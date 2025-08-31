@@ -13,15 +13,16 @@ export class HealthController {
     const apiKey = this.configService.get('audio.elevenlabsApiKey');
     
     return {
-      status: 'ok',
+      status: apiKey ? 'ok' : 'degraded',
       timestamp: new Date().toISOString(),
       service: 'meeting-audio-service',
       version: process.env.npm_package_version || '1.0.0',
       environment: process.env.NODE_ENV || 'development',
       dependencies: {
-        elevenlabs: apiKey ? 'configured' : 'missing',
+        elevenlabs: apiKey ? 'configured' : 'missing - audio generation unavailable',
         ffmpeg: 'requires_system_install',
       },
+      message: apiKey ? 'All systems operational' : 'Audio generation unavailable - missing ELEVENLABS_API_KEY',
     };
   }
 

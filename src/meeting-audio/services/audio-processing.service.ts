@@ -264,18 +264,27 @@ export class AudioProcessingService {
   }
 
   /**
-   * Clean up temporary files
+   * Clean up temporary files (improved version)
    */
   private async cleanupTempFiles(tempDir: string): Promise<void> {
     try {
-      const files = await fs.readdir(tempDir);
-      for (const file of files) {
-        await fs.unlink(path.join(tempDir, file));
-      }
-      await fs.rmdir(tempDir);
-      this.logger.debug(`Cleaned up temp directory: ${tempDir}`);
+      // CRITICAL: Use fs.rm instead of deprecated fs.rmdir
+      await fs.rm(tempDir, { recursive: true, force: true });
+      this.logger.debug(`✅ Cleaned up temp directory: ${tempDir}`);
     } catch (error) {
-      this.logger.warn(`Failed to clean up temp directory ${tempDir}:`, error);
+      this.logger.warn(`⚠️  Failed to clean up temp directory ${tempDir}:`, error);
+      
+      // Fallback: try to clean individual files if directory removal fails
+      try {
+        const files = await fs.readdir(tempDir);
+        await Promise.allSettled(
+          files.map(file => fs.unlink(path.join(tempDir, file)))
+        );
+        await fs.rmdir(tempDir);
+        this.logger.debug(`✅ Fallback cleanup successful: ${tempDir}`);
+      } catch (fallbackError) {
+        this.logger.error(`❌ Complete cleanup failed for ${tempDir}:`, fallbackError);
+      }
     }
   }
 

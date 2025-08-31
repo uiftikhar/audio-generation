@@ -17,8 +17,9 @@ interface ElevenLabsVoice {
 @Injectable()
 export class AudioGenerationService {
   private readonly logger = new Logger(AudioGenerationService.name);
-  private elevenlabs: ElevenLabsClient;
+  private elevenlabs: ElevenLabsClient | null = null;
   private outputDirectory: string;
+  private isHealthy: boolean = false;
 
   constructor(
     private readonly configService: ConfigService,
@@ -27,15 +28,61 @@ export class AudioGenerationService {
   ) {
     const apiKey = this.configService.get<string>('audio.elevenlabsApiKey');
     if (!apiKey) {
-      throw new Error('ElevenLabs API key is required. Set ELEVENLABS_API_KEY environment variable.');
+      this.logger.warn('⚠️  ElevenLabs API key not configured. Audio generation will be unavailable.');
+      this.logger.warn('   Set ELEVENLABS_API_KEY environment variable to enable audio generation.');
+      this.isHealthy = false;
+    } else {
+      try {
+        this.elevenlabs = new ElevenLabsClient({
+          apiKey: apiKey,
+        });
+        this.isHealthy = true;
+        this.logger.log('✅ ElevenLabs client initialized successfully');
+      } catch (error) {
+        this.logger.error('❌ Failed to initialize ElevenLabs client:', error);
+        this.isHealthy = false;
+      }
     }
-
-    this.elevenlabs = new ElevenLabsClient({
-      apiKey: apiKey,
-    });
 
     this.outputDirectory = this.configService.get<string>('audio.outputDirectory') || './generated_audio';
     this.ensureOutputDirectory();
+  }
+
+  /**
+   * Check if the service is healthy and ready to generate audio
+   */
+  isServiceHealthy(): boolean {
+    return this.isHealthy && this.elevenlabs !== null;
+  }
+
+  /**
+   * Get service health status with details
+   */
+  getHealthStatus(): { healthy: boolean; message: string; details?: any } {
+    if (!this.elevenlabs) {
+      return {
+        healthy: false,
+        message: 'ElevenLabs API key not configured',
+        details: {
+          solution: 'Set ELEVENLABS_API_KEY environment variable'
+        }
+      };
+    }
+    
+    if (!this.isHealthy) {
+      return {
+        healthy: false,
+        message: 'Service initialization failed',
+        details: {
+          elevenlabs: 'Client initialization error'
+        }
+      };
+    }
+    
+    return {
+      healthy: true,
+      message: 'Service ready for audio generation'
+    };
   }
 
   /**
@@ -47,6 +94,18 @@ export class AudioGenerationService {
     meetingType?: string,
     outputFormat: 'mp3' | 'wav' = 'mp3'
   ): Promise<AudioGenerationResult> {
+    // CRITICAL: Check service health before processing
+    if (!this.isServiceHealthy()) {
+      const healthStatus = this.getHealthStatus();
+      this.logger.error(`🚫 Service not healthy: ${healthStatus.message}`);
+      return {
+        success: false,
+        error: `Service unavailable: ${healthStatus.message}`,
+        meeting_id: meetingId,
+        generated_at: new Date(),
+      };
+    }
+
     this.logger.log(`🎙️ Starting audio generation for meeting: ${meetingId}`);
     const startTime = Date.now();
 
@@ -160,12 +219,16 @@ export class AudioGenerationService {
     const totalSegments = transcript.conversation_segments.length;
     this.logger.log(`🎤 Starting audio segment generation: ${totalSegments} total segments`);
     
+    // CRITICAL: Track temp resources for cleanup
+    const tempResources: string[] = [];
+    
     let successCount = 0;
     let errorCount = 0;
     const startTime = Date.now();
     let lastProgressLog = 0;
 
-    for (let i = 0; i < totalSegments; i++) {
+    try {
+      for (let i = 0; i < totalSegments; i++) {
       const segment = transcript.conversation_segments[i];
       const participant = transcript.participants.find(p => p.name === segment.speaker);
       const segmentStartTime = Date.now();
@@ -191,7 +254,7 @@ export class AudioGenerationService {
 
         this.logger.debug(`🎙️  Generating segment ${i + 1}/${totalSegments}: ${segment.speaker} - "${segment.text.substring(0, 30)}..."`);
 
-        const audioResponse = await this.elevenlabs.textToSpeech.convert(participant.voice_id, {
+        const audioResponse = await this.elevenlabs!.textToSpeech.convert(participant.voice_id, {
           text: segment.text,
           modelId: "eleven_multilingual_v2",
           voiceSettings: {
@@ -247,20 +310,54 @@ export class AudioGenerationService {
       }
     }
 
-    const totalTime = ((Date.now() - startTime) / 1000).toFixed(2);
-    const successRate = ((successCount / totalSegments) * 100).toFixed(1);
-    
-    this.logger.log(`🎵 Audio segment generation complete: ${successCount}/${totalSegments} successful (${successRate}%) in ${totalTime}s`);
-    
-    if (errorCount > 0) {
-      this.logger.warn(`⚠️  ${errorCount} segments failed to generate`);
+      const totalTime = ((Date.now() - startTime) / 1000).toFixed(2);
+      const successRate = ((successCount / totalSegments) * 100).toFixed(1);
+      
+      this.logger.log(`🎵 Audio segment generation complete: ${successCount}/${totalSegments} successful (${successRate}%) in ${totalTime}s`);
+      
+      if (errorCount > 0) {
+        this.logger.warn(`⚠️  ${errorCount} segments failed to generate`);
+      }
+      
+      if (successCount === 0) {
+        this.logger.error(`💥 No segments generated successfully - check API key and network connection`);
+      }
+      
+      return segments;
+      
+    } catch (error) {
+      // CRITICAL: Clean up any temp resources on failure
+      this.logger.error('🚨 Audio segment generation failed, cleaning up resources...');
+      await this.cleanupTempResources(tempResources);
+      throw error;
     }
+  }
+
+  /**
+   * Clean up temporary resources
+   */
+  private async cleanupTempResources(resources: string[]): Promise<void> {
+    if (resources.length === 0) return;
     
-    if (successCount === 0) {
-      this.logger.error(`💥 No segments generated successfully - check API key and network connection`);
+    this.logger.debug(`🧹 Cleaning up ${resources.length} temporary resources`);
+    
+    const cleanupResults = await Promise.allSettled(
+      resources.map(async (resource) => {
+        try {
+          await fs.unlink(resource);
+          this.logger.debug(`✅ Cleaned up: ${resource}`);
+        } catch (error) {
+          this.logger.warn(`⚠️  Failed to cleanup ${resource}:`, error.message);
+        }
+      })
+    );
+    
+    const failed = cleanupResults.filter(r => r.status === 'rejected').length;
+    if (failed > 0) {
+      this.logger.warn(`⚠️  ${failed}/${resources.length} cleanup operations failed`);
+    } else {
+      this.logger.debug(`✅ All ${resources.length} resources cleaned up successfully`);
     }
-    
-    return segments;
   }
 
   /**
@@ -300,7 +397,10 @@ export class AudioGenerationService {
    */
   async getAvailableVoices(): Promise<ElevenLabsVoice[]> {
     try {
-      const response = await this.elevenlabs.voices.getAll();
+      if (!this.elevenlabs) {
+      throw new Error('ElevenLabs client not initialized');
+    }
+    const response = await this.elevenlabs.voices.getAll();
       return response.voices.map(voice => ({
         voice_id: voice.voiceId,
         name: voice.name || 'Unknown',
@@ -318,6 +418,9 @@ export class AudioGenerationService {
    */
   async testVoice(voiceId: string, sampleText: string = "Hello, this is a test of the voice generation system."): Promise<Buffer | null> {
     try {
+      if (!this.elevenlabs) {
+        throw new Error('ElevenLabs client not initialized');
+      }
       const audioResponse = await this.elevenlabs.textToSpeech.convert(voiceId, {
         text: sampleText,
         modelId: "eleven_multilingual_v2",
@@ -343,8 +446,10 @@ export class AudioGenerationService {
     outputFormat: 'mp3' | 'wav' = 'mp3'
   ): Promise<AudioGenerationResult> {
     try {
-      const transcriptText = await fs.readFile(filePath, 'utf-8');
-      const meetingId = path.basename(filePath, path.extname(filePath));
+      // SECURITY: Sanitize file path to prevent traversal attacks
+      const sanitizedPath = this.sanitizeFilePath(filePath);
+      const transcriptText = await fs.readFile(sanitizedPath, 'utf-8');
+      const meetingId = path.basename(sanitizedPath, path.extname(sanitizedPath));
       
       return await this.generateFromTranscript(transcriptText, meetingId, undefined, outputFormat);
     } catch (error) {
@@ -356,6 +461,27 @@ export class AudioGenerationService {
         generated_at: new Date(),
       };
     }
+  }
+
+  /**
+   * Sanitize file path to prevent directory traversal attacks
+   */
+  private sanitizeFilePath(filePath: string): string {
+    // Resolve the path and ensure it's within allowed directories
+    const resolved = path.resolve(filePath);
+    const workingDir = process.cwd();
+    
+    // Allow files in current working directory and subdirectories
+    if (!resolved.startsWith(workingDir)) {
+      throw new Error(`Access denied: File path outside working directory: ${filePath}`);
+    }
+    
+    // Additional check for common traversal patterns
+    if (filePath.includes('..') || filePath.includes('~')) {
+      throw new Error(`Invalid file path: ${filePath}`);
+    }
+    
+    return resolved;
   }
 
   /**

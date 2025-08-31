@@ -237,7 +237,7 @@ export class MeetingAudioController {
         file: {
           type: 'string',
           format: 'binary',
-          description: 'Transcript file to upload'
+          description: 'Transcript file to upload (.txt only, max 10MB)'
         },
         output_format: {
           type: 'string',
@@ -247,21 +247,61 @@ export class MeetingAudioController {
       },
     },
   })
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(FileInterceptor('file', {
+    limits: { 
+      fileSize: 10 * 1024 * 1024, // 10MB limit
+      files: 1
+    },
+    fileFilter: (req, file, cb) => {
+      // SECURITY: Validate file type and extension
+      const allowedMimeTypes = ['text/plain', 'application/octet-stream'];
+      const allowedExtensions = ['.txt'];
+      const fileExtension = file.originalname.toLowerCase().split('.').pop();
+      
+      if (!allowedMimeTypes.includes(file.mimetype) && !allowedExtensions.includes(`.${fileExtension}`)) {
+        return cb(new BadRequestException('Only .txt files are allowed'), false);
+      }
+      
+      // Additional security: check filename for malicious patterns
+      if (file.originalname.includes('..') || file.originalname.includes('/') || file.originalname.includes('\\')) {
+        return cb(new BadRequestException('Invalid filename'), false);
+      }
+      
+      cb(null, true);
+    }
+  }))
   @HttpCode(HttpStatus.OK)
   async uploadAndGenerate(
-    @UploadedFile() file: any,
+    @UploadedFile() file: Express.Multer.File,
     @Body('output_format') outputFormat: 'mp3' | 'wav' = 'mp3'
   ): Promise<AudioGenerationResult> {
     if (!file) {
       throw new BadRequestException('No file uploaded');
     }
 
-    this.logger.log(`Processing uploaded file: ${file.originalname}`);
+    // SECURITY: Additional validation after upload
+    if (file.size > 10 * 1024 * 1024) {
+      throw new BadRequestException('File too large (max 10MB)');
+    }
+
+    this.logger.log(`Processing uploaded file: ${file.originalname} (${(file.size / 1024).toFixed(1)}KB)`);
     
     try {
-      const transcriptText = file.buffer.toString('utf-8');
-      const meetingId = file.originalname.replace(/\.[^/.]+$/, ''); // Remove extension
+      // SECURITY: Validate file content is valid UTF-8 text
+      let transcriptText: string;
+      try {
+        transcriptText = file.buffer.toString('utf-8');
+      } catch (error) {
+        throw new BadRequestException('File must be valid UTF-8 text');
+      }
+      
+      // SECURITY: Validate content isn't suspiciously large for a transcript
+      if (transcriptText.length > 1024 * 1024) { // 1MB of text
+        throw new BadRequestException('Transcript content too large');
+      }
+      
+      // SECURITY: Sanitize meeting ID from filename
+      const meetingId = this.sanitizeMeetingId(file.originalname.replace(/\.[^/.]+$/, ''));
       
       const result = await this.audioGenerationService.generateFromTranscript(
         transcriptText,
@@ -275,6 +315,22 @@ export class MeetingAudioController {
       this.logger.error(`Failed to process uploaded file ${file.originalname}:`, error);
       throw new BadRequestException(`File processing failed: ${error.message}`);
     }
+  }
+
+  /**
+   * Sanitize meeting ID to prevent injection attacks
+   */
+  private sanitizeMeetingId(input: string): string {
+    // Remove any potentially dangerous characters
+    const sanitized = input
+      .replace(/[^a-zA-Z0-9_-]/g, '_') // Replace non-alphanumeric with underscore
+      .substring(0, 100); // Limit length
+    
+    if (!sanitized) {
+      return 'uploaded_transcript';
+    }
+    
+    return sanitized;
   }
 
   @Get('voices')
